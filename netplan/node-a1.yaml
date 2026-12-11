@@ -1,0 +1,11 @@
+# node-a1 (Site A). Check the card name with: ip -br link
+network:
+  version: 2
+  ethernets:
+    ens33:
+      addresses: [10.10.1.11/24]
+      routes:
+        - to: default
+          via: 10.10.1.254
+      nameservers:
+        addresses: [8.8.8.8, 1.1.1.1]

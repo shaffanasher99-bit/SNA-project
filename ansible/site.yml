@@ -1,0 +1,185 @@
+---
+# Builds the WHOLE platform from code. Run:  ansible-playbook site.yml -K
+# Safe to run again and again (idempotent).
+
+# ---------- 1. Router: joins Site A and Site B, gives them internet ----------
+- name: Configure the router between Site A and Site B
+  hosts: routers
+  become: true
+  tasks:
+    - name: Turn on IP forwarding (makes this VM a router)
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/99-router.conf
+        content: "net.ipv4.ip_forward = 1\n"
+      notify: Reload sysctl
+
+    - name: NAT so both sites can reach the internet through the router
+      ansible.builtin.copy:
+        dest: /etc/nftables.conf
+        content: |
+          #!/usr/sbin/nft -f
+          flush ruleset
+          table ip nat {
+            chain postrouting {
+              type nat hook postrouting priority 100;
+              oifname "{{ ansible_facts["default_ipv4"]["interface"] }}" masquerade
+            }
+          }
+      notify: Restart nftables
+
+    - name: Make sure nftables is installed
+      ansible.builtin.apt:
+        name: nftables
+        update_cache: true
+
+    - name: Start nftables at boot
+      ansible.builtin.service:
+        name: nftables
+        enabled: true
+        state: started
+
+    - name: Add node names to /etc/hosts
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        line: "{{ hostvars[item].ansible_host }} {{ item }}"
+      loop: "{{ groups['nodes'] }}"
+
+    - name: Install HAProxy (one front door that spreads traffic over both sites)
+      ansible.builtin.apt:
+        name: haproxy
+        update_cache: true
+
+    - name: Configure HAProxy
+      ansible.builtin.copy:
+        dest: /etc/haproxy/haproxy.cfg
+        content: |
+          global
+            log /dev/log local0
+          defaults
+            mode http
+            timeout connect 3s
+            timeout client 30s
+            timeout server 30s
+            retries 3
+            option redispatch
+          frontend web
+            bind *:80
+            default_backend k8s_nodes
+          backend k8s_nodes
+            balance roundrobin
+            option httpchk GET /
+          {% for host in groups['nodes'] %}
+            server {{ host }} {{ hostvars[host].ansible_host }}:{{ app_nodeport }} check inter 2s fall 2 rise 2
+          {% endfor %}
+          listen stats
+            bind *:8404
+            stats enable
+            stats uri /
+            stats refresh 2s
+      notify: Restart haproxy
+
+  handlers:
+    - name: Reload sysctl
+      ansible.builtin.command: sysctl --system
+    - name: Restart nftables
+      ansible.builtin.service:
+        name: nftables
+        state: restarted
+    - name: Restart haproxy
+      ansible.builtin.service:
+        name: haproxy
+        state: restarted
+
+# ---------- 2. Common setup on every Kubernetes node ----------
+- name: Prepare all nodes
+  hosts: nodes
+  become: true
+  tasks:
+    - name: Set the hostname
+      ansible.builtin.hostname:
+        name: "{{ inventory_hostname }}"
+
+    - name: Add all node names to /etc/hosts
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        line: "{{ hostvars[item].ansible_host }} {{ item }}"
+      loop: "{{ groups['nodes'] }}"
+
+    - name: Install curl
+      ansible.builtin.apt:
+        name: curl
+        update_cache: true
+
+# ---------- 3. k3s server (control plane) at Site A ----------
+- name: Install k3s server
+  hosts: k3s_server
+  become: true
+  tasks:
+    - name: Install k3s server
+      ansible.builtin.shell: >
+        curl -sfL https://get.k3s.io |
+        K3S_TOKEN={{ k3s_token }} sh -s - server
+        --node-ip {{ ansible_host }}
+        --node-label topology.kubernetes.io/zone={{ site }}
+        --write-kubeconfig-mode 644
+        --disable traefik
+      args:
+        creates: /usr/local/bin/k3s-uninstall.sh
+
+    - name: Wait until the server node is Ready
+      ansible.builtin.command: k3s kubectl wait --for=condition=Ready node/{{ inventory_hostname }} --timeout=30s
+      register: ready
+      until: ready.rc == 0
+      retries: 10
+      delay: 10
+      changed_when: false
+
+# ---------- 4. k3s agent (worker) at Site B ----------
+- name: Install k3s agents
+  hosts: k3s_agents
+  become: true
+  tasks:
+    - name: Install k3s agent and join the cluster
+      ansible.builtin.shell: >
+        curl -sfL https://get.k3s.io |
+        K3S_URL=https://{{ k3s_server_ip }}:6443 K3S_TOKEN={{ k3s_token }} sh -s - agent
+        --node-ip {{ ansible_host }}
+        --node-label topology.kubernetes.io/zone={{ site }}
+      args:
+        creates: /usr/local/bin/k3s-agent-uninstall.sh
+
+# ---------- 5. Deploy the highly available app ----------
+- name: Deploy the HA web app
+  hosts: k3s_server
+  become: true
+  tasks:
+    - name: Wait until ALL nodes are Ready
+      ansible.builtin.command: k3s kubectl wait --for=condition=Ready nodes --all --timeout=30s
+      register: allready
+      until: allready.rc == 0
+      retries: 12
+      delay: 10
+      changed_when: false
+
+    - name: Copy the Kubernetes manifests
+      ansible.builtin.copy:
+        src: ../k8s/
+        dest: /opt/sna-k8s/
+
+    - name: Apply the manifests
+      ansible.builtin.command: k3s kubectl apply -f /opt/sna-k8s/
+      register: applied
+      changed_when: "'configured' in applied.stdout or 'created' in applied.stdout"
+
+    - name: Wait for the app to be running
+      ansible.builtin.command: k3s kubectl -n demo rollout status deployment/web --timeout=180s
+      changed_when: false
+
+    - name: Show where the pods run
+      ansible.builtin.command: k3s kubectl -n demo get pods -o wide
+      register: pods
+      changed_when: false
+
+    - name: Result
+      ansible.builtin.debug:
+        msg: "{{ pods.stdout_lines }}"

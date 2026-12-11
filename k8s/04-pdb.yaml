@@ -1,0 +1,11 @@
+# Never allow planned maintenance to take more than 1 pod down at a time
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: web
+  namespace: demo
+spec:
+  minAvailable: 3
+  selector:
+    matchLabels:
+      app: web

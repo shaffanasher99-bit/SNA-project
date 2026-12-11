@@ -1,0 +1,4 @@
+# Shared settings
+k3s_server_ip: 10.10.1.11
+k3s_token: "sna-part1-secret-token"   # any string; all nodes must use the same one
+app_nodeport: 30080

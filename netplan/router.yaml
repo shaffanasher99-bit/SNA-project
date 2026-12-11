@@ -1,0 +1,10 @@
+# Router: 3 network cards. Check names with: ip -br link
+network:
+  version: 2
+  ethernets:
+    ens33:                      # NAT card -> internet
+      dhcp4: true
+    ens37:                      # VMnet2 -> Site A
+      addresses: [10.10.1.254/24]
+    ens38:                      # VMnet3 -> Site B
+      addresses: [10.10.2.254/24]
